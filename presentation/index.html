@@ -7450,8 +7450,9 @@ window.FairValueDeck = {
    from this computer, so a slow connection cannot make it stop in the middle. The file itself is unchanged.
    The film is also kept in the browser's cache: opening the deck again on the same computer needs no download. */
 (function registerFilmPreloader(deck) {
-  const CHUNK_BYTES = 2 * 1024 * 1024;
-  const ATTEMPTS_PER_CHUNK = 6;
+  const CHUNK_BYTES = 1024 * 1024;
+  const SILENCE_LIMIT_MILLISECONDS = 8000;
+  const LONGEST_RETRY_DELAY_MILLISECONDS = 5000;
   const CACHE_NAME = 'fair-value-film';
 
   const filmElement = document.querySelector('[data-video-player]');
@@ -7462,16 +7463,67 @@ window.FairValueDeck = {
 
   /* ---------- Download ---------- */
 
+  /* Reads one piece. A connection that goes silent is dropped after a few seconds, because it may never answer. */
   async function fetchChunk(address, firstByte) {
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        const response = await fetch(address, { headers: { Range: `bytes=${firstByte}-${firstByte + CHUNK_BYTES - 1}` } });
-        if (!response.ok) throw new Error(`film download: ${response.status}`);
-        return { isPartial: response.status === 206, totalBytes: Number(response.headers.get('Content-Range')?.split('/')[1]), bytes: await response.blob() };
-      } catch (downloadError) {
-        if (attempt === ATTEMPTS_PER_CHUNK) throw downloadError;
-        await wait(attempt * 1000);
+    const connection = new AbortController();
+    let silenceTimer = null;
+    const restartSilenceTimer = () => {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = window.setTimeout(() => connection.abort(), SILENCE_LIMIT_MILLISECONDS);
+    };
+    try {
+      restartSilenceTimer();
+      const response = await fetch(address, {
+        headers: { Range: `bytes=${firstByte}-${firstByte + CHUNK_BYTES - 1}` },
+        cache: 'no-store',
+        signal: connection.signal,
+      });
+      if (!response.ok) throw new Error(`film download: ${response.status}`);
+      const bodyReader = response.body.getReader();
+      const pieces = [];
+      for (;;) {
+        const { done, value } = await bodyReader.read();
+        if (done) break;
+        pieces.push(value);
+        restartSilenceTimer();
       }
+      const bytes = new Blob(pieces);
+      const expectedBytes = Number(response.headers.get('Content-Length'));
+      if (expectedBytes && bytes.size !== expectedBytes) throw new Error('film download: piece cut short');
+      return { isPartial: response.status === 206, totalBytes: Number(response.headers.get('Content-Range')?.split('/')[1]), bytes };
+    } finally {
+      window.clearTimeout(silenceTimer);
+    }
+  }
+
+  /* Keeps trying for as long as the page is open: the network may come back long before the film is needed. */
+  async function fetchChunkUntilItArrives(address, firstByte) {
+    for (let failedAttempts = 0; ; failedAttempts += 1) {
+      try {
+        return await fetchChunk(address, firstByte);
+      } catch (downloadError) {
+        if (/: 4\d\d$/.test(downloadError.message)) throw downloadError;
+        await wait(Math.min((failedAttempts + 1) * 500, LONGEST_RETRY_DELAY_MILLISECONDS));
+      }
+    }
+  }
+
+  /* Pieces that arrived are stored one by one, so refreshing the page continues from the same point. */
+  async function readStoredChunk(chunkAddress) {
+    try {
+      const storedResponse = await (await caches.open(CACHE_NAME)).match(chunkAddress);
+      if (!storedResponse) return null;
+      return { isPartial: true, totalBytes: Number(storedResponse.headers.get('X-Film-Bytes')), bytes: await storedResponse.blob() };
+    } catch {
+      return null;
+    }
+  }
+
+  async function storeChunk(chunkAddress, chunk) {
+    try {
+      await (await caches.open(CACHE_NAME)).put(chunkAddress, new Response(chunk.bytes, { headers: { 'X-Film-Bytes': String(chunk.totalBytes) } }));
+    } catch {
+      /* Without storage the download simply starts over after a refresh. */
     }
   }
 
@@ -7481,7 +7533,12 @@ window.FairValueDeck = {
     let receivedBytes = 0;
     for (;;) {
       while (!filmElement.paused) await wait(500);
-      const chunk = await fetchChunk(address, receivedBytes);
+      const chunkAddress = `${address}&from=${receivedBytes}`;
+      let chunk = await readStoredChunk(chunkAddress);
+      if (!chunk) {
+        chunk = await fetchChunkUntilItArrives(address, receivedBytes);
+        if (chunk.isPartial) await storeChunk(chunkAddress, chunk);
+      }
       chunks.push(chunk.bytes);
       receivedBytes += chunk.bytes.size;
       if (!chunk.isPartial || receivedBytes >= chunk.totalBytes) return new Blob(chunks, { type: 'video/mp4' });
