@@ -7454,6 +7454,7 @@ window.FairValueDeck = {
   const SILENCE_LIMIT_MILLISECONDS = 8000;
   const LONGEST_RETRY_DELAY_MILLISECONDS = 5000;
   const CACHE_NAME = 'fair-value-film';
+  const DOWNLOAD_ATTEMPTS = 3;
 
   const filmElement = document.querySelector('[data-video-player]');
   const isOnWebsite = window.location.protocol.startsWith('http');
@@ -7539,12 +7540,44 @@ window.FairValueDeck = {
         chunk = await fetchChunkUntilItArrives(address, receivedBytes);
         if (chunk.isPartial) await storeChunk(chunkAddress, chunk);
       }
+      /* A server may answer a request for one piece with the whole film: then that answer alone is the film. */
+      if (!chunk.isPartial) return new Blob([chunk.bytes], { type: 'video/mp4' });
       chunks.push(chunk.bytes);
       receivedBytes += chunk.bytes.size;
-      if (!chunk.isPartial || receivedBytes >= chunk.totalBytes) return new Blob(chunks, { type: 'video/mp4' });
+      if (receivedBytes >= chunk.totalBytes) return new Blob(chunks, { type: 'video/mp4' });
       status.percent = Math.floor((receivedBytes / chunk.totalBytes) * 100);
       showStatus();
     }
+  }
+
+  /* The film's version is the start of its SHA-256 fingerprint, so a damaged copy is recognised before it is played. */
+  async function isWholeFilm(filmBlob) {
+    const fingerprint = await crypto.subtle.digest('SHA-256', await filmBlob.arrayBuffer());
+    const fingerprintText = Array.from(new Uint8Array(fingerprint), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return fingerprintText.startsWith(filmElement.dataset.filmVersion);
+  }
+
+  async function clearCache() {
+    try {
+      await caches.delete(CACHE_NAME);
+    } catch {
+      /* Nothing was stored. */
+    }
+  }
+
+  async function getWholeFilm(address) {
+    const storedFilm = await readFromCache(address);
+    if (storedFilm && await isWholeFilm(storedFilm)) return storedFilm;
+    if (storedFilm) await clearCache();
+    for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
+      const filmBlob = await download(address);
+      if (await isWholeFilm(filmBlob)) {
+        keepInCache(address, filmBlob);
+        return filmBlob;
+      }
+      await clearCache();
+    }
+    throw new Error('film download: the copy is damaged');
   }
 
   async function readFromCache(address) {
@@ -7624,12 +7657,7 @@ window.FairValueDeck = {
     filmElement.addEventListener('playing', showStatus);
     showStatus();
     try {
-      let filmBlob = await readFromCache(address);
-      if (!filmBlob) {
-        filmBlob = await download(address);
-        keepInCache(address, filmBlob);
-      }
-      await useDownloadedFilm(filmBlob);
+      await useDownloadedFilm(await getWholeFilm(address));
     } catch {
       status.state = 'failed';
       filmElement.preload = 'auto';
